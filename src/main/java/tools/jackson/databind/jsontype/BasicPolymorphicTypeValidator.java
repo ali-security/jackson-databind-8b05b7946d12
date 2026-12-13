@@ -18,7 +18,18 @@ import tools.jackson.databind.util.ClassUtil;
  *<br>
  * For example:
  *<pre>
- *  [ADD EXAMPLE HERE]
+ * PolymorphicTypeValidator ptv = BasicPolymorphicTypeValidator.builder()
+ *     // base type that polymorphism is enabled for
+ *     .allowIfBaseType(MyValue.class)
+ *     // accept any subtype of MyValue under our own package
+ *     .allowIfSubType("com.example.values.")
+ *     // and any concrete subtype of this specific safe interface
+ *     .allowIfSubType(SafeMarker.class)
+ *     .build();
+ *
+ *  ObjectMapper mapper = JsonMapper.builder()
+ *          .activateDefaultTyping(ptv, DefaultTyping.NON_FINAL)
+ *          .build();
  *</pre>
  */
 public class BasicPolymorphicTypeValidator
@@ -93,6 +104,13 @@ public class BasicPolymorphicTypeValidator
          * covers their element types (see {@link PolymorphicTypeValidator#isArrayTypeAllowedExplicitly}).
          */
         protected Set<Class<?>> _explicitArrayTypes;
+
+        /**
+         * [databind#5981]: when true, validateSubType() unwraps arrays (recursively
+         * for nested arrays) and validates the innermost element type against
+         * {@code _subTypeClassMatchers}.
+         */
+        protected boolean _acceptArrayTypes = false;
 
         protected Builder() { }
 
@@ -284,12 +302,24 @@ public class BasicPolymorphicTypeValidator
         }
 
         /**
-         * Method for appending matcher that will allow all subtypes that are Java arrays
-         * (regardless of element type). Note that this does NOT validate element type
-         * itself as long as Polymorphic Type handling is enabled for element type: this
-         * is the case with all standard "Default Typing" inclusion criteria as well as for
-         * annotation ({@code @JsonTypeInfo}) use case (since annotation only applies to element
-         * types, not container).
+         * Method for enabling validation of Java array sub-types: when called, the
+         * validator unwraps any array (recursively for nested arrays) and validates
+         * the innermost element type against the configured sub-class matchers.
+         * Arrays of primitive element types (and of {@link java.lang.Number}) are accepted
+         * without an explicit allow-list entry, since they can't carry gadget chains
+         * (elements of {@code Number[]} are JDK scalars, or have validated type ids
+         * of their own).
+         *<p>
+         * NOTE: the array-element check of this method runs as part of
+         * {@code validateSubType()}, so it does not apply when name-based sub-type
+         * matchers (see {@link #allowIfSubType(Pattern)} / {@link #allowIfSubType(String)})
+         * have already approved the array's class name.
+         *<p>
+         * NOTE (behavior change for [databind#5981]): prior versions added a
+         * matcher that approved every array regardless of element type, which let
+         * an attacker bypass an explicit sub-class allow-list by wrapping a denied
+         * class as an array (e.g. {@code Evil[]}). Callers that relied on "allow every
+         * array" must now also allow-list the element types they intend to accept.
          *<p>
          * NOTE: not used with other Java collection types ({@link java.util.List}s,
          *    {@link java.util.Collection}s), mostly since use of generic types as polymorphic
@@ -305,12 +335,8 @@ public class BasicPolymorphicTypeValidator
          * does not).
          */
         public Builder allowIfSubTypeIsArray() {
-            return _appendSubClassMatcher(new TypeMatcher() {
-                @Override
-                public boolean match(DatabindContext ctxt, Class<?> clazz) {
-                    return clazz.isArray();
-                }
-            });
+            _acceptArrayTypes = true;
+            return this;
         }
 
         /**
@@ -347,7 +373,8 @@ public class BasicPolymorphicTypeValidator
                     (_subTypeNameMatchers == null) ? null : _subTypeNameMatchers.toArray(new NameMatcher[0]),
                     (_subTypeClassMatchers == null) ? null : _subTypeClassMatchers.toArray(new TypeMatcher[0]),
                     // (copied: the builder may go on being used)
-                    (_explicitArrayTypes == null) ? null : new HashSet<>(_explicitArrayTypes)
+                    (_explicitArrayTypes == null) ? null : new HashSet<>(_explicitArrayTypes),
+                    _acceptArrayTypes // [databind#5981]
             );
         }
 
@@ -419,6 +446,13 @@ public class BasicPolymorphicTypeValidator
      */
     private final List<Class<?>> _explicitArrayTypesToMatch;
 
+    /**
+     * [databind#5981]: when true, validateSubType() unwraps arrays (recursively
+     * for nested arrays) and validates the innermost element type against the
+     * sub-class matchers.
+     */
+    protected final boolean _acceptArrayTypes;
+
     protected BasicPolymorphicTypeValidator(Set<Class<?>> invalidBaseTypes,
             TypeMatcher[] baseTypeMatchers,
             NameMatcher[] subTypeNameMatchers, TypeMatcher[] subClassMatchers) {
@@ -430,12 +464,22 @@ public class BasicPolymorphicTypeValidator
             TypeMatcher[] baseTypeMatchers,
             NameMatcher[] subTypeNameMatchers, TypeMatcher[] subClassMatchers,
             Set<Class<?>> explicitArrayTypes) {
+        this(invalidBaseTypes, baseTypeMatchers, subTypeNameMatchers, subClassMatchers,
+                explicitArrayTypes, false);
+    }
+
+    // [databind#5981]
+    protected BasicPolymorphicTypeValidator(Set<Class<?>> invalidBaseTypes,
+            TypeMatcher[] baseTypeMatchers,
+            NameMatcher[] subTypeNameMatchers, TypeMatcher[] subClassMatchers,
+            Set<Class<?>> explicitArrayTypes, boolean acceptArrayTypes) {
         _invalidBaseTypes = invalidBaseTypes;
         _baseTypeMatchers = baseTypeMatchers;
         _subTypeNameMatchers = subTypeNameMatchers;
         _subClassMatchers = subClassMatchers;
         _explicitArrayTypes = explicitArrayTypes;
         _explicitArrayTypesToMatch = _explicitArrayTypesToMatch(explicitArrayTypes);
+        _acceptArrayTypes = acceptArrayTypes;
     }
 
     private static List<Class<?>> _explicitArrayTypesToMatch(Set<Class<?>> arrayTypes)
@@ -527,8 +571,28 @@ public class BasicPolymorphicTypeValidator
     @Override
     public Validity validateSubType(DatabindContext ctxt, JavaType baseType, JavaType subType)
     {
+        Class<?> subClass = subType.getRawClass();
+        // [databind#5981]: if array handling is enabled, unwrap (recursively for
+        // nested arrays) and validate the innermost element type. Primitive
+        // element types (and `Number`) are accepted without an explicit allow-list
+        // entry, since they can't carry gadget chains ([CVE-2026-110879]: abstract
+        // and interface types in general no longer are, as they may still be
+        // deserializable).
+        // Otherwise fall through to the regular sub-class matcher loop with the
+        // unwrapped element type.
+        if (_acceptArrayTypes && subClass.isArray()) {
+            do {
+                subClass = subClass.getComponentType();
+            } while (subClass.isArray());
+            if (subClass.isPrimitive() || (subClass == Number.class)) {
+                return Validity.ALLOWED;
+            }
+            // [databind#5988]: after array unwrap, also consult name-based matchers
+            if (validateSubClassName(ctxt, baseType, subClass.getName()) == Validity.ALLOWED) {
+                return Validity.ALLOWED;
+            }
+        }
         if (_subClassMatchers != null)  {
-            final Class<?> subClass = subType.getRawClass();
             for (TypeMatcher m : _subClassMatchers) {
                 if (m.match(ctxt, subClass)) {
                     return Validity.ALLOWED;
