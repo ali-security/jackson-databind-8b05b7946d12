@@ -15,14 +15,15 @@ import tools.jackson.databind.testutil.DatabindTestUtil;
 import static org.junit.jupiter.api.Assertions.*;
 
 /**
- * [databind#5969] (external-type-id path): @JsonView bypass for
- * regular (non-creator) properties handled by
+ * [databind#5969] / [databind#5971] (external-type-id path): @JsonView bypass for
+ * regular (non-creator) and creator properties handled by
  * {@code BeanDeserializer.deserializeUsingPropertyBasedWithExternalTypeId()}.
  *
  * Same gap as the plain and unwrapped property-based-creator paths: an external
  * type id ({@code @JsonTypeInfo(include = EXTERNAL_PROPERTY)}) combined with a
  * property-based {@code @JsonCreator} routes through a dedicated method whose
- * regular-property ([databind#5969]) branch did not check {@code visibleInView}.
+ * creator-property ([databind#5971]) and regular-property ([databind#5969])
+ * branches did not check {@code visibleInView}.
  */
 public class ExternalTypeIdViewBypassTest extends DatabindTestUtil
 {
@@ -40,6 +41,10 @@ public class ExternalTypeIdViewBypassTest extends DatabindTestUtil
         @JsonView(PublicView.class)
         public final String name;
 
+        // Creator parameter, view-restricted -> creator-property branch ([databind#5971]).
+        @JsonView(AdminView.class)
+        public final String secret;
+
         // Non-creator, view-restricted property -> regular-property branch ([databind#5969]).
         @JsonView(AdminView.class)
         public String password;
@@ -54,8 +59,10 @@ public class ExternalTypeIdViewBypassTest extends DatabindTestUtil
 
         @JsonCreator
         public Envelope(@JsonProperty("name") @JsonView(PublicView.class) String name,
+                @JsonProperty("secret") @JsonView(AdminView.class) String secret,
                 @JsonProperty("value") @JsonView(PublicView.class) Value value) {
             this.name = name;
+            this.secret = secret;
             this.value = value;
         }
     }
@@ -63,7 +70,7 @@ public class ExternalTypeIdViewBypassTest extends DatabindTestUtil
     private final ObjectMapper MAPPER = newJsonMapper();
 
     private static final String FULL_JSON =
-            "{\"name\":\"alice\",\"password\":\"pw\","
+            "{\"name\":\"alice\",\"secret\":\"sssh\",\"password\":\"pw\","
             + "\"valueType\":\"string\",\"value\":{\"v\":\"x\"}}";
 
     // Negative control: AdminView populates the view-restricted properties.
@@ -75,6 +82,7 @@ public class ExternalTypeIdViewBypassTest extends DatabindTestUtil
                 .forType(Envelope.class)
                 .readValue(FULL_JSON);
         assertEquals("alice", result.name);
+        assertEquals("sssh", result.secret);
         assertEquals("pw", result.password);
         assertTrue(result.value instanceof StringValue);
     }
@@ -92,5 +100,20 @@ public class ExternalTypeIdViewBypassTest extends DatabindTestUtil
         assertNull(result.password,
                 "[databind#5969] @JsonView(AdminView) property was populated in PublicView " +
                 "via the external-type-id path. password = " + result.password);
+    }
+
+    // Formerly failing: under PublicView the @JsonView(AdminView) creator parameter
+    // "secret" must not be populated via the external-type-id path.
+    @Test
+    public void testCreatorPropertyHonorsViewWithExternalTypeId() throws Exception {
+        Envelope result = MAPPER.readerWithView(PublicView.class)
+                .forType(Envelope.class)
+                .readValue(FULL_JSON);
+
+        assertEquals("alice", result.name);
+        assertTrue(result.value instanceof StringValue);
+        assertNull(result.secret,
+                "[databind#5971] @JsonView(AdminView) creator parameter was populated in PublicView " +
+                "via the external-type-id path. secret = " + result.secret);
     }
 }
